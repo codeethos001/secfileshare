@@ -25,6 +25,7 @@ wheels/
 
 # Virtual environments & local state
 backend/.pytest_cache/
+backend/storage/
 .coverage
 htmlcov/
 *.sqlite3
