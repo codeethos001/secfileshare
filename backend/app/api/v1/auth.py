@@ -74,3 +74,20 @@ def get_me(current_user: User = Depends(get_current_user)):
         created_at=current_user.created_at,
         has_keypair=bool(current_user.keys)
     )
+
+
+@router.get("/lookup")
+def lookup_user_by_email(
+    email: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Look up a registered user by their email address.
+    Returns { id, name } for sharing purposes. Never reveals passwords or tokens."""
+    user = db.query(User).filter(
+        User.email == email.lower().strip(),
+        User.is_active == True
+    ).first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return {"id": user.id, "name": user.name}

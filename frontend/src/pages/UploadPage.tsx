@@ -9,8 +9,10 @@ import {
   ExternalLink,
   AlertCircle,
   RefreshCw,
+  Key,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { wrapFileKeyForRecipient } from '../lib/key-management';
 
 export const UploadPage: React.FC = () => {
   const [file, setFile] = useState<File | null>(null);
@@ -23,6 +25,8 @@ export const UploadPage: React.FC = () => {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [generatedShareUrl, setGeneratedShareUrl] = useState<string | null>(null);
+  const [recipientShareDone, setRecipientShareDone] = useState(false);
+  const [recipientName, setRecipientName] = useState('');
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -33,6 +37,7 @@ export const UploadPage: React.FC = () => {
       setFile(e.target.files[0]);
       setError(null);
       setGeneratedShareUrl(null);
+      setRecipientShareDone(false);
     }
   };
 
@@ -42,6 +47,7 @@ export const UploadPage: React.FC = () => {
       setFile(e.dataTransfer.files[0]);
       setError(null);
       setGeneratedShareUrl(null);
+      setRecipientShareDone(false);
     }
   };
 
@@ -60,54 +66,79 @@ export const UploadPage: React.FC = () => {
     if (!window.isSecureContext || !window.crypto?.subtle) {
       setError(
         'Web Crypto API is unavailable. This app requires a secure context. ' +
-        'Please open it at http://localhost:5173 or serve it over HTTPS — ' +
+        'Open it at http://localhost:5173 or serve it over HTTPS — ' +
         'not via a plain-HTTP IP address (e.g. http://192.168.x.x:5173).'
       );
+      return;
+    }
+
+    if (shareType === 'RECIPIENT' && !recipientEmail.trim()) {
+      setError('Enter the recipient\'s email address.');
       return;
     }
 
     setIsUploading(true);
     setUploadProgress(0);
     setError(null);
+    setGeneratedShareUrl(null);
+    setRecipientShareDone(false);
 
-    // fileId is declared here so the catch block can clean up an orphaned
-    // server-side record if encryption fails after initUpload succeeds.
+    // fileId declared here so catch block can clean up an orphaned server record.
     let fileId: string | null = null;
 
     try {
-      // 1. Generate 256-bit AES-GCM Key in memory
-      setStatusMessage('Generating 256-bit AES-GCM cryptographic key in browser...');
+      // ── 1. Generate 256-bit AES-GCM key in browser ─────────────────────────
+      setStatusMessage('Generating 256-bit AES-GCM cryptographic key in browser…');
       const rawKey = window.crypto.getRandomValues(new Uint8Array(32));
-      const keyBase64 = btoa(String.fromCharCode(...rawKey))
-        .replace(/\+/g, '-')
-        .replace(/\//g, '_')
-        .replace(/=+$/, '');
 
-      // 2. Prepare file chunks
+      // ── 2. For RECIPIENT shares: resolve recipient & fetch their public key ──
+      let recipientId: string | null = null;
+      let encapsulatedKey: string | null = null;
+      let encryptedKey: string | null = null;
+
+      if (shareType === 'RECIPIENT') {
+        setStatusMessage('Looking up recipient and fetching their public key…');
+        const userInfo = await api.lookupUserByEmail(recipientEmail.trim());
+        if (!userInfo) {
+          throw new Error(`No registered user found with email "${recipientEmail}".`);
+        }
+        recipientId = userInfo.id;
+        setRecipientName(userInfo.name);
+
+        // Fetch their published public key
+        const pubKeyInfo = await api.getUserPublicKey(userInfo.id);
+
+        // ECDH key-agreement: wrap the AES file key for the recipient
+        setStatusMessage(`Encrypting file key for ${userInfo.name} using ECDH P-256…`);
+        const envelope = await wrapFileKeyForRecipient(pubKeyInfo.public_key, rawKey);
+        encapsulatedKey = envelope.encapsulatedKey;
+        encryptedKey = envelope.encryptedKey;
+      }
+
+      // ── 3. Prepare chunk metadata ───────────────────────────────────────────
       const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB
       const totalDataChunks = Math.ceil(file.size / CHUNK_SIZE);
-      const totalChunks = totalDataChunks + 1; // Chunk 0 is metadata manifest
+      const totalChunks = totalDataChunks + 1; // Chunk 0 = encrypted manifest
 
-      setStatusMessage('Encrypting metadata manifest (Chunk 0)...');
-      setUploadProgress(10);
+      setStatusMessage('Encrypting metadata manifest (Chunk 0)…');
+      setUploadProgress(5);
 
-      // Create IV Prefix (8 random bytes)
+      // 8-byte random IV prefix (shared across all chunks; chunk index forms the last 4 bytes)
       const ivPrefixBytes = window.crypto.getRandomValues(new Uint8Array(8));
       const ivPrefixHex = Array.from(ivPrefixBytes)
-        .map((b) => b.toString(16).padStart(2, '0'))
+        .map(b => b.toString(16).padStart(2, '0'))
         .join('');
 
-      // Initialize upload on backend
+      // ── 4. Initialise upload on backend ────────────────────────────────────
       const initRes = await api.initUpload({
         chunk_count: totalChunks,
         iv_prefix: ivPrefixHex,
         crypto_version: 'v1.0-aes256gcm',
-        total_ciphertext_size: file.size + totalChunks * 28, // approx with tags
+        total_ciphertext_size: file.size + totalChunks * 28,
       });
+      fileId = initRes.file_id;
 
-      const fileId = initRes.file_id;
-
-      // Import key to WebCrypto
+      // ── 5. Import raw key into Web Crypto ──────────────────────────────────
       const cryptoKey = await window.crypto.subtle.importKey(
         'raw',
         rawKey,
@@ -116,22 +147,21 @@ export const UploadPage: React.FC = () => {
         ['encrypt']
       );
 
-      // Helper to build 96-bit (12-byte) IV for chunk index
+      // Build 96-bit (12-byte) IV: 8-byte prefix ‖ 4-byte big-endian index
       const buildIV = (index: number) => {
         const iv = new Uint8Array(12);
         iv.set(ivPrefixBytes, 0);
-        const view = new DataView(iv.buffer);
-        view.setUint32(8, index, false); // 4-byte big-endian
+        new DataView(iv.buffer).setUint32(8, index, false);
         return iv;
       };
 
-      // Helper to build Associated Authenticated Data (AAD)
+      // Build AAD: binds chunk to this specific file, preventing cross-file replay
       const buildAAD = (index: number) => {
         const aadObj = { v: 1, file_id: fileId, chunk_index: index, total_chunks: totalChunks };
         return new TextEncoder().encode(JSON.stringify(aadObj));
       };
 
-      // 3. Encrypt & Upload Chunk 0 (Manifest)
+      // ── 6. Encrypt & upload Chunk 0 (manifest) ─────────────────────────────
       const manifest = {
         filename: file.name,
         mime_type: file.type || 'application/octet-stream',
@@ -147,51 +177,70 @@ export const UploadPage: React.FC = () => {
         manifestBytes
       );
       await api.uploadChunk(fileId, 0, new Uint8Array(encManifest));
+      setUploadProgress(15);
 
-      // 4. Encrypt & Upload Data Chunks (1 to N)
+      // ── 7. Encrypt & upload data chunks ────────────────────────────────────
       for (let i = 0; i < totalDataChunks; i++) {
         const chunkIndex = i + 1;
-        setStatusMessage(`Encrypting & uploading chunk ${chunkIndex} of ${totalDataChunks}...`);
+        setStatusMessage(`Encrypting & uploading chunk ${chunkIndex} of ${totalDataChunks}…`);
 
         const start = i * CHUNK_SIZE;
         const end = Math.min(start + CHUNK_SIZE, file.size);
-        const slice = file.slice(start, end);
-        const sliceBuffer = await slice.arrayBuffer();
+        const sliceBuffer = await file.slice(start, end).arrayBuffer();
 
         const encSlice = await window.crypto.subtle.encrypt(
           { name: 'AES-GCM', iv: buildIV(chunkIndex), additionalData: buildAAD(chunkIndex) },
           cryptoKey,
           sliceBuffer
         );
-
         await api.uploadChunk(fileId, chunkIndex, new Uint8Array(encSlice));
 
-        const progressPercent = 20 + Math.floor(((i + 1) / totalDataChunks) * 70);
-        setUploadProgress(progressPercent);
+        setUploadProgress(15 + Math.floor(((i + 1) / totalDataChunks) * 70));
       }
 
-      // 5. Complete Upload
-      setStatusMessage('Validating chunk integrity and finalizing upload...');
+      // ── 8. Finalise upload ─────────────────────────────────────────────────
+      setStatusMessage('Validating chunk integrity and finalising upload…');
       await api.completeUpload(fileId);
+      setUploadProgress(90);
 
-      // 6. Create Share
-      setStatusMessage('Generating zero-knowledge sharing capability...');
-      const shareRes = await api.createShare(fileId, {
+      // ── 9. Create share ────────────────────────────────────────────────────
+      setStatusMessage('Generating sharing capability…');
+      await api.createShare(fileId, {
         share_type: shareType,
         expiry_hours: expiryHours,
         max_downloads: maxDownloads === '' ? undefined : Number(maxDownloads),
-        recipient_email: shareType === 'RECIPIENT' ? recipientEmail : undefined,
+        // RECIPIENT: include key envelope; LINK: omit (key goes in URL fragment instead)
+        recipient_email: shareType === 'RECIPIENT' ? recipientEmail.trim() : undefined,
+        encapsulated_key: encapsulatedKey ?? undefined,
+        encrypted_key: encryptedKey ?? undefined,
       });
 
       setUploadProgress(100);
 
-      // Secret link carries the key in the URL fragment #k=...
-      const origin = window.location.origin;
-      const shareLink = `${origin}/s/${shareRes.id}#k=${keyBase64}`;
-      setGeneratedShareUrl(shareLink);
-      setStatusMessage('File encrypted and uploaded successfully!');
+      if (shareType === 'LINK') {
+        // Build URL fragment link: key never touches the server
+        const keyBase64 = btoa(String.fromCharCode(...rawKey))
+          .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const shareLink = `${window.location.origin}/s/${(await api.listShares())[0]?.id ?? fileId}#k=${keyBase64}`;
+        // Re-fetch actual share ID from the most-recent share
+        const shares = await api.listShares();
+        const newest = shares.find(s => s.file_id === fileId);
+        setGeneratedShareUrl(
+          newest
+            ? `${window.location.origin}/s/${newest.id}#k=${keyBase64}`
+            : shareLink
+        );
+        setStatusMessage('File encrypted and uploaded successfully!');
+      } else {
+        setRecipientShareDone(true);
+        setStatusMessage(`File delivered securely to ${recipientName || recipientEmail}!`);
+      }
     } catch (err: any) {
       console.error(err);
+      // Clean up orphaned server record if upload was initialised but failed
+      if (fileId) {
+        try { await api.deleteFile(fileId); } catch { /* ignore */ }
+      }
       setError(err.message || 'An error occurred during encryption or upload.');
     } finally {
       setIsUploading(false);
@@ -222,7 +271,7 @@ export const UploadPage: React.FC = () => {
         </div>
       )}
 
-      {/* Success View: Generated Share Link */}
+      {/* Success: LINK share */}
       {generatedShareUrl ? (
         <div className="p-8 rounded-2xl bg-navy-900 border border-cyan-800 shadow-2xl space-y-6">
           <div className="flex items-center gap-3 text-cyan-400">
@@ -262,10 +311,7 @@ export const UploadPage: React.FC = () => {
 
           <div className="flex justify-between items-center pt-2">
             <button
-              onClick={() => {
-                setGeneratedShareUrl(null);
-                setFile(null);
-              }}
+              onClick={() => { setGeneratedShareUrl(null); setFile(null); }}
               className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition"
             >
               Upload Another File
@@ -280,13 +326,52 @@ export const UploadPage: React.FC = () => {
             </a>
           </div>
         </div>
+      ) : recipientShareDone ? (
+        /* Success: RECIPIENT (asymmetric) share */
+        <div className="p-8 rounded-2xl bg-navy-900 border border-emerald-700 shadow-2xl space-y-4">
+          <div className="flex items-center gap-3 text-emerald-400">
+            <Key className="w-7 h-7" />
+            <div>
+              <h2 className="text-lg font-bold text-white">File Delivered via Asymmetric Encryption!</h2>
+              <p className="text-xs text-slate-400">
+                The file key was encrypted with <strong className="text-slate-200">{recipientName || recipientEmail}</strong>'s public key (ECDH P-256 + AES-KW).
+                Only they can decrypt it using their private key vault.
+              </p>
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl bg-emerald-950/20 border border-emerald-800/40 text-xs text-emerald-300 space-y-1">
+            <p className="font-semibold">What happened (cryptographically):</p>
+            <ol className="list-decimal list-inside space-y-0.5 pl-1 text-emerald-400/80">
+              <li>Your browser generated a random AES-256-GCM key and encrypted the file.</li>
+              <li>An ephemeral ECDH keypair was generated in your browser.</li>
+              <li>ECDH( ephemeral_private, {recipientName || 'recipient'}'s public key ) → shared secret.</li>
+              <li>HKDF-SHA256 derived an AES-KW key from the shared secret.</li>
+              <li>AES-KW wrapped the file key — only the recipient's ECDH private key can unwrap it.</li>
+              <li>The ephemeral public key + wrapped key were sent to the server as a key envelope.</li>
+            </ol>
+          </div>
+
+          <p className="text-xs text-slate-400">
+            <strong className="text-slate-200">{recipientName || recipientEmail}</strong> will see this file in their{' '}
+            <strong className="text-slate-200">Inbox</strong> and can decrypt it with their passphrase.
+            No share link is needed — no key ever appeared in a URL.
+          </p>
+
+          <button
+            onClick={() => { setRecipientShareDone(false); setFile(null); setRecipientEmail(''); }}
+            className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition"
+          >
+            Upload Another File
+          </button>
+        </div>
       ) : (
         /* Upload & Configuration Form */
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* File Dropzone Area */}
+          {/* File Dropzone */}
           <div className="lg:col-span-2 space-y-4">
             <div
-              onDragOver={(e) => e.preventDefault()}
+              onDragOver={e => e.preventDefault()}
               onDrop={handleDrop}
               onClick={() => fileInputRef.current?.click()}
               className={`p-10 border-2 border-dashed rounded-2xl text-center cursor-pointer transition flex flex-col items-center justify-center min-h-[280px] ${
@@ -295,12 +380,7 @@ export const UploadPage: React.FC = () => {
                   : 'border-slate-800 hover:border-cyan-500/50 bg-navy-900/60'
               }`}
             >
-              <input
-                ref={fileInputRef}
-                type="file"
-                onChange={handleFileChange}
-                className="hidden"
-              />
+              <input ref={fileInputRef} type="file" onChange={handleFileChange} className="hidden" />
 
               {file ? (
                 <div className="space-y-3">
@@ -319,16 +399,14 @@ export const UploadPage: React.FC = () => {
                 </div>
               ) : (
                 <div className="space-y-3">
-                  <div className="w-14 h-14 rounded-2xl bg-slate-800 flex items-center justify-center text-slate-400 mx-auto">
+                  <div className="w-14 h-14 rounded-2xl bg-slate-800 flex items-center justify-center mx-auto">
                     <UploadCloud className="w-7 h-7 text-cyan-400" />
                   </div>
                   <div>
                     <p className="text-sm font-semibold text-white">
                       Drag & drop your file here, or <span className="text-cyan-400">browse</span>
                     </p>
-                    <p className="text-xs text-slate-500 mt-1">
-                      Any file format up to 100 MB. Encrypted in browser memory.
-                    </p>
+                    <p className="text-xs text-slate-500 mt-1">Any file format up to 100 MB. Encrypted in browser memory.</p>
                   </div>
                 </div>
               )}
@@ -374,20 +452,28 @@ export const UploadPage: React.FC = () => {
                       : 'bg-navy-950 border-slate-800 text-slate-400 hover:text-slate-300'
                   }`}
                 >
-                  Secret Link (#k=...)
+                  Secret Link
+                  <span className="block text-[10px] font-normal mt-0.5 opacity-70">#k= in URL</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setShareType('RECIPIENT')}
                   className={`py-2 px-3 rounded-lg text-xs font-medium border text-center transition ${
                     shareType === 'RECIPIENT'
-                      ? 'bg-cyan-500/10 border-cyan-500/50 text-cyan-400 font-semibold'
+                      ? 'bg-emerald-500/10 border-emerald-500/50 text-emerald-400 font-semibold'
                       : 'bg-navy-950 border-slate-800 text-slate-400 hover:text-slate-300'
                   }`}
                 >
-                  HPKE Recipient
+                  Asymmetric
+                  <span className="block text-[10px] font-normal mt-0.5 opacity-70">ECDH P-256</span>
                 </button>
               </div>
+
+              {shareType === 'RECIPIENT' && (
+                <div className="p-2.5 rounded-lg bg-emerald-950/20 border border-emerald-800/40 text-[11px] text-emerald-300">
+                  🔑 Key encrypted with recipient's public key — no key in any URL. Only the recipient can decrypt using their private key vault.
+                </div>
+              )}
             </div>
 
             {shareType === 'RECIPIENT' && (
@@ -396,10 +482,11 @@ export const UploadPage: React.FC = () => {
                 <input
                   type="email"
                   value={recipientEmail}
-                  onChange={(e) => setRecipientEmail(e.target.value)}
+                  onChange={e => setRecipientEmail(e.target.value)}
                   placeholder="bob@company.com"
                   className="w-full px-3 py-2 rounded-lg bg-navy-950 border border-slate-800 text-xs text-white outline-none focus:border-cyan-500"
                 />
+                <p className="text-[11px] text-slate-500">Must be a registered SecureShare user with a published keypair.</p>
               </div>
             )}
 
@@ -408,7 +495,7 @@ export const UploadPage: React.FC = () => {
               <label className="text-xs font-semibold text-slate-400">Link Expiration</label>
               <select
                 value={expiryHours}
-                onChange={(e) => setExpiryHours(Number(e.target.value))}
+                onChange={e => setExpiryHours(Number(e.target.value))}
                 className="w-full px-3 py-2 rounded-lg bg-navy-950 border border-slate-800 text-xs text-slate-200 outline-none focus:border-cyan-500"
               >
                 <option value={1}>1 hour</option>
@@ -423,7 +510,7 @@ export const UploadPage: React.FC = () => {
               <label className="text-xs font-semibold text-slate-400">Download Limit</label>
               <select
                 value={maxDownloads}
-                onChange={(e) => setMaxDownloads(e.target.value === '' ? '' : Number(e.target.value))}
+                onChange={e => setMaxDownloads(e.target.value === '' ? '' : Number(e.target.value))}
                 className="w-full px-3 py-2 rounded-lg bg-navy-950 border border-slate-800 text-xs text-slate-200 outline-none focus:border-cyan-500"
               >
                 <option value="">Unlimited</option>
@@ -443,7 +530,7 @@ export const UploadPage: React.FC = () => {
               {isUploading ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  Encrypting & Uploading...
+                  Encrypting & Uploading…
                 </>
               ) : (
                 <>

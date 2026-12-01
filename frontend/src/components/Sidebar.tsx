@@ -5,6 +5,7 @@ import {
   UploadCloud,
   FolderLock,
   Share2,
+  Inbox,
   Activity,
   Settings,
   ShieldCheck,
@@ -12,11 +13,12 @@ import {
 } from 'lucide-react';
 
 export const Sidebar: React.FC = () => {
-  const navItems = [
+  const navItems: { name: string; to: string; icon: React.ElementType; badge?: string }[] = [
     { name: 'Overview', to: '/dashboard', icon: LayoutDashboard },
     { name: 'Upload Files', to: '/upload', icon: UploadCloud },
     { name: 'My Files', to: '/files', icon: FolderLock },
     { name: 'Sharing Links', to: '/shares', icon: Share2 },
+    { name: 'Inbox', to: '/inbox', icon: Inbox, badge: '🔑' },
     { name: 'Security Activity', to: '/activity', icon: Activity },
     { name: 'Settings', to: '/settings', icon: Settings },
   ];
@@ -44,7 +46,8 @@ export const Sidebar: React.FC = () => {
                   }
                 >
                   <Icon className="w-4 h-4" />
-                  {item.name}
+                  <span className="flex-1">{item.name}</span>
+                  {item.badge && <span className="text-[11px]">{item.badge}</span>}
                 </NavLink>
               );
             })}
@@ -59,11 +62,11 @@ export const Sidebar: React.FC = () => {
           <span>E2EE Active</span>
         </div>
         <p className="text-[11px] text-slate-400 leading-relaxed">
-          AES-256-GCM chunked encryption with client-side keys. The server cannot access file content.
+          AES-256-GCM + ECDH P-256 asymmetric key-wrap. Server never accesses file keys.
         </p>
         <div className="flex items-center gap-1.5 text-[10px] font-mono text-cyan-500/80">
           <Lock className="w-3 h-3" />
-          <span>RFC 9180 + RFC 9106</span>
+          <span>ECIES + AES-KW + HKDF-SHA256</span>
         </div>
       </div>
     </aside>

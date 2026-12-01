@@ -38,7 +38,8 @@ export interface ShareItem {
 
 export interface PublicShareInfo {
   share_id: string;
-  file_id: string;
+  file_id: string;              // actual file UUID – used for AAD during decryption
+  share_type: 'LINK' | 'RECIPIENT';
   chunk_count: number;
   iv_prefix: string;
   crypto_version: string;
@@ -51,6 +52,7 @@ export interface PublicShareInfo {
 
 export interface DownloadSessionResponse {
   download_session_token: string;
+  file_id: string;              // actual file UUID – used for AAD during decryption
   chunk_count: number;
   iv_prefix: string;
   crypto_version: string;
@@ -66,4 +68,19 @@ export interface AuditEventItem {
   timestamp: string;
   metadata_json: string;
   prev_hash: string | null;
+}
+
+/** One item returned from GET /api/v1/inbox */
+export interface InboxItem {
+  envelope_id: string;
+  share_id: string | null;    // ID of the RECIPIENT share – use to access DownloadPage
+  file_id: string;
+  sender_id: string;
+  sender_name: string;
+  chunk_count: number;
+  iv_prefix: string;
+  ciphertext_size: number;
+  encapsulated_key: string;   // ephemeral sender public key (SPKI base64url)
+  encrypted_key: string;      // AES-KW-wrapped file key (base64url)
+  created_at: string;
 }

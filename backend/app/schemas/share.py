@@ -28,7 +28,8 @@ class ShareResponse(BaseModel):
 
 class PublicShareInfo(BaseModel):
     share_id: str
-    file_id: str
+    file_id: str            # actual file UUID – so frontend can build correct AAD
+    share_type: str         # 'LINK' or 'RECIPIENT'
     chunk_count: int
     iv_prefix: str
     crypto_version: str
@@ -41,6 +42,7 @@ class PublicShareInfo(BaseModel):
 
 class StartDownloadSessionResponse(BaseModel):
     download_session_token: str
+    file_id: str            # actual file UUID – so frontend can build correct AAD
     chunk_count: int
     iv_prefix: str
     crypto_version: str

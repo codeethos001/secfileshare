@@ -6,6 +6,7 @@ from app.schemas.key import RegisterKeyRequest, UserKeyResponse, PublicUserKeyRe
 from app.models.user import User
 from app.models.user_key import UserKey
 from app.models.key_envelope import KeyEnvelope
+from app.models.share import Share
 from app.core.dependencies import get_current_user
 
 router = APIRouter(tags=["Keys & Hybrid Envelopes"])
@@ -79,8 +80,16 @@ def get_inbox(
     for env in envelopes:
         file = env.file
         if file and file.status == "COMPLETED":
+            # Find the ACTIVE/most-recent share for this file so the frontend can link to it
+            share = (
+                db.query(Share)
+                .filter(Share.file_id == file.id, Share.share_type == "RECIPIENT", Share.status == "ACTIVE")
+                .order_by(Share.created_at.desc())
+                .first()
+            )
             results.append({
                 "envelope_id": env.id,
+                "share_id": share.id if share else None,
                 "file_id": file.id,
                 "sender_id": file.owner_id,
                 "sender_name": file.owner.name if file.owner else "Unknown",

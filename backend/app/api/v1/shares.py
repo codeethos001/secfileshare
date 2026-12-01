@@ -82,6 +82,7 @@ def get_public_share(id: str, db: Session = Depends(get_db)):
         return PublicShareInfo(
             share_id=share.id,
             file_id=file.id,
+            share_type=share.share_type,
             chunk_count=file.chunk_count,
             iv_prefix=file.iv_prefix,
             crypto_version=file.crypto_version,
@@ -106,6 +107,7 @@ def start_download_session(id: str, request: Request, db: Session = Depends(get_
         )
         return StartDownloadSessionResponse(
             download_session_token=token,
+            file_id=file.id,
             chunk_count=file.chunk_count,
             iv_prefix=file.iv_prefix,
             crypto_version=file.crypto_version,

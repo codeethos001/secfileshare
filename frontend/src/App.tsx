@@ -15,6 +15,7 @@ import { SharesPage } from './pages/SharesPage';
 import { DownloadPage } from './pages/DownloadPage';
 import { AuditLogsPage } from './pages/AuditLogsPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { InboxPage } from './pages/InboxPage';
 
 // Detect whether we are in a Secure Context (HTTPS or localhost).
 // window.crypto.subtle is undefined on plain-HTTP non-localhost origins.
@@ -53,6 +54,7 @@ export const App: React.FC = () => {
               <Route path="/upload" element={<UploadPage />} />
               <Route path="/files" element={<MyFilesPage />} />
               <Route path="/shares" element={<SharesPage />} />
+              <Route path="/inbox" element={<InboxPage />} />
               <Route path="/activity" element={<AuditLogsPage />} />
               <Route path="/settings" element={<SettingsPage />} />
             </Route>
